@@ -8,6 +8,20 @@ Target weights:
 
 ---
 
+## TL;DR: Speedup vs Stock `llama.cpp` (`0528f5a`)
+
+| Workload | Stock `llama.cpp` | `nanbeige-vk` | Change |
+|---|---:|---:|---:|
+| **Single-stream decode (`C=1`, `1x64K`–`1x96K`)** | `32.0–32.1` agg (`32.1–32.3` stream) | **`35.6–35.8` agg (`36.2–36.5` stream)** | **`+11% to +13%` faster** |
+| **Long-context decode (~10.2K prompt, cold)** | `19.78 tok/s` | **`25.24 tok/s`** | **`+27.6%` faster** |
+| **Long-context repeat (~10.2K prompt, warm prefix cache)** | `85.4 s` TTFT (`0.71 tok/s` e2e) | **`82.3 ms` TTFT (`25.02 tok/s` e2e)** | **`-99.9%` TTFT (`~1000×`)** |
+| **Max concurrency (`C=8`, `8x8K`)** | `57.80` agg (`7.55`/stream) | **`58.38` agg (`8.05`/stream)** | **`+1.0%` agg (`+6.6%`/stream)** |
+| **Short prefill (`pp512`)** | `241.93 tok/s` | **`246.26 tok/s`** | **`+1.8%` faster** |
+| **DFlash2 (`1x64K`)** | `21.78 tok/s`, `7979.9 MiB` | **`22.29` stream (`22.05` agg), `7238.3 MiB`** | **`+2.3%` faster, `-9.3%` VRAM (`-742 MiB`)** |
+| **Mid-batch concurrency (`C=2` / `C=4`)** | `47.2–47.4` / `57.6 tok/s` | `43.6–44.1` / `44.3–44.4 tok/s` | **`-7.6%` / `-23.0%` (stock `llama.cpp` wins here)** |
+
+---
+
 ## Architecture & Optimizations
 
 1. **Looped-Transformer Resident Execution**:

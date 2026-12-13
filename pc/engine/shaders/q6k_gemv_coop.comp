@@ -1,0 +1,161 @@
+#version 450
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+// Polaris10 4-wave cooperative-X Q6_K GEMV (NUM_COLS=2 -> 16 KiB LDS -> 16 waves/CU = 4 waves/SIMD)
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+layout(constant_id = 0) const uint ROWS_PER_WAVE = 2u;
+layout(constant_id = 1) const uint NUM_COLS = 2u;
+
+layout(set = 0, binding = 0) readonly buffer Ql { uvec4 q[]; } w_ql;
+layout(set = 0, binding = 1) readonly buffer Qh { uvec4 q[]; } w_qh;
+layout(set = 0, binding = 2) readonly buffer Scales { uvec4 s[]; } w_sc;
+layout(set = 0, binding = 3) readonly buffer D { uint d[]; } w_d;
+layout(set = 0, binding = 4) readonly buffer X { vec4 v[]; } x_buf;
+layout(set = 0, binding = 5) buffer Dst { float v[]; } dst_buf;
+
+layout(push_constant) uniform PC {
+    uint M_rows;
+    uint K_dim;
+    uint n_tokens;
+    uint add_to_dst;
+} pc;
+
+// 8 superblocks * 64 vec4s = 512 vec4s = 8 KiB per column (NUM_COLS=2 -> 16 KiB)
+shared vec4 s_x[NUM_COLS][8][64];
+
+int sbyte(uint word, uint byte_idx) {
+    return bitfieldExtract(int(word), int(byte_idx * 8u), 8);
+}
+
+#define Q6_DOT4(xvec, qlw, q_shift, qhw, h_shift, sc) \
+{ \
+    vec4 qv = vec4( \
+        float(int(((qlw >> (0u + q_shift)) & 0xFu) | (((qhw >> (0u + h_shift)) & 3u) << 4u)) - 32), \
+        float(int(((qlw >> (8u + q_shift)) & 0xFu) | (((qhw >> (8u + h_shift)) & 3u) << 4u)) - 32), \
+        float(int(((qlw >> (16u + q_shift)) & 0xFu) | (((qhw >> (16u + h_shift)) & 3u) << 4u)) - 32), \
+        float(int(((qlw >> (24u + q_shift)) & 0xFu) | (((qhw >> (24u + h_shift)) & 3u) << 4u)) - 32)  \
+    ); \
+    sum += dot(xvec, qv) * (sc); \
+}
+
+void main() {
+    uint wg_row0 = gl_WorkGroupID.x * (4u * ROWS_PER_WAVE);
+    uint tok0 = gl_WorkGroupID.y * NUM_COLS;
+    if (wg_row0 >= pc.M_rows || tok0 >= pc.n_tokens) return;
+
+    uint tid = gl_LocalInvocationID.x;
+    uint wave = tid >> 6u;
+    uint lane = tid & 63u;
+    uint wave_row0 = wg_row0 + wave * ROWS_PER_WAVE;
+
+    uint nb = pc.K_dim >> 8u;
+    uint x_stride = pc.K_dim >> 2u;
+
+    uint sb_lane = lane & 7u;
+    uint sb_group = lane >> 3u;
+    uint half_n = sb_lane >> 2u;
+    uint lg = sb_lane & 3u;
+    uint is = lg >> 1u;
+    uint x_lane_off = half_n * 32u + lg * 2u;
+
+    float acc[ROWS_PER_WAVE][NUM_COLS];
+    for (uint r = 0u; r < ROWS_PER_WAVE; ++r) {
+        for (uint c = 0u; c < NUM_COLS; ++c) {
+            acc[r][c] = 0.0;
+        }
+    }
+
+    for (uint sb_base = 0u; sb_base < nb; sb_base += 8u) {
+        // 256 threads load 8 superblocks (2 passes of 4 superblocks)
+        for (uint p = 0u; p < 2u; ++p) {
+            uint sb_in_pass = p * 4u + wave;
+            uint ld_sb = sb_base + sb_in_pass;
+            if (ld_sb < nb) {
+                uint x_off = ld_sb * 64u + lane;
+                for (uint c = 0u; c < NUM_COLS; ++c) {
+                    uint tok = tok0 + c;
+                    if (tok >= pc.n_tokens) break;
+                    s_x[c][sb_in_pass][lane] = x_buf.v[tok * x_stride + x_off];
+                }
+            }
+        }
+        barrier();
+
+        uint sb = sb_base + sb_group;
+        if (sb < nb && wave_row0 < pc.M_rows) {
+            for (uint r = 0u; r < ROWS_PER_WAVE; ++r) {
+                uint row = wave_row0 + r;
+                if (row >= pc.M_rows) break;
+                uint blk = row * nb + sb;
+
+                uint d_word = w_d.d[blk >> 1u];
+                float d = unpackHalf2x16(d_word >> ((blk & 1u) * 16u)).x;
+
+                uvec4 sc_v = w_sc.s[blk];
+                uint s_base_w = half_n * 2u;
+                uint w_a = sc_v[s_base_w];
+                uint w_b = sc_v[s_base_w + 1u];
+                float s0 = d * float(sbyte(w_a, is + 0u));
+                float s1 = d * float(sbyte(w_a, is + 2u));
+                float s2 = d * float(sbyte(w_b, is + 0u));
+                float s3 = d * float(sbyte(w_b, is + 2u));
+
+                uvec4 ql_a = w_ql.q[blk * 8u + half_n * 4u + (lg >> 1u)];
+                uvec4 ql_b = w_ql.q[blk * 8u + half_n * 4u + 2u + (lg >> 1u)];
+                uint ql0_w0 = ql_a[(lg & 1u) * 2u + 0u];
+                uint ql0_w1 = ql_a[(lg & 1u) * 2u + 1u];
+                uint ql1_w0 = ql_b[(lg & 1u) * 2u + 0u];
+                uint ql1_w1 = ql_b[(lg & 1u) * 2u + 1u];
+
+                uvec4 qh_v = w_qh.q[blk * 4u + half_n * 2u + (lg >> 1u)];
+                uint qh_w0 = qh_v[(lg & 1u) * 2u + 0u];
+                uint qh_w1 = qh_v[(lg & 1u) * 2u + 1u];
+
+                for (uint c = 0u; c < NUM_COLS; ++c) {
+                    uint tok = tok0 + c;
+                    if (tok >= pc.n_tokens) break;
+                    float sum = 0.0;
+                    {
+                        vec4 x00 = s_x[c][sb_group][x_lane_off + 0u];
+                        vec4 x01 = s_x[c][sb_group][x_lane_off + 1u];
+                        Q6_DOT4(x00, ql0_w0, 0u, qh_w0, 0u, s0)
+                        Q6_DOT4(x01, ql0_w1, 0u, qh_w1, 0u, s0)
+                        vec4 x10 = s_x[c][sb_group][x_lane_off + 8u];
+                        vec4 x11 = s_x[c][sb_group][x_lane_off + 9u];
+                        Q6_DOT4(x10, ql1_w0, 0u, qh_w0, 2u, s1)
+                        Q6_DOT4(x11, ql1_w1, 0u, qh_w1, 2u, s1)
+                    }
+                    {
+                        vec4 x20 = s_x[c][sb_group][x_lane_off + 16u];
+                        vec4 x21 = s_x[c][sb_group][x_lane_off + 17u];
+                        Q6_DOT4(x20, ql0_w0, 4u, qh_w0, 4u, s2)
+                        Q6_DOT4(x21, ql0_w1, 4u, qh_w1, 4u, s2)
+                        vec4 x30 = s_x[c][sb_group][x_lane_off + 24u];
+                        vec4 x31 = s_x[c][sb_group][x_lane_off + 25u];
+                        Q6_DOT4(x30, ql1_w0, 4u, qh_w0, 6u, s3)
+                        Q6_DOT4(x31, ql1_w1, 4u, qh_w1, 6u, s3)
+                    }
+                    acc[r][c] += sum;
+                }
+            }
+        }
+        if (sb_base + 8u < nb) barrier();
+    }
+
+    if (wave_row0 >= pc.M_rows) return;
+    for (uint r = 0u; r < ROWS_PER_WAVE; ++r) {
+        uint row = wave_row0 + r;
+        if (row >= pc.M_rows) break;
+        for (uint c = 0u; c < NUM_COLS; ++c) {
+            uint tok = tok0 + c;
+            if (tok >= pc.n_tokens) break;
+            float res = subgroupAdd(acc[r][c]);
+            if (subgroupElect()) {
+                uint idx = tok * pc.M_rows + row;
+                if (pc.add_to_dst != 0u) dst_buf.v[idx] += res;
+                else dst_buf.v[idx] = res;
+            }
+        }
+    }
+}

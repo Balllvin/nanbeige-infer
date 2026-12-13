@@ -1,0 +1,22 @@
+#version 450
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer Src { uvec4 data[]; } src;
+layout(set = 0, binding = 1) writeonly buffer Dst { uvec4 out_data[]; } dst;
+
+layout(push_constant) uniform PC {
+    uint n_vec4;
+    uint iters;
+} pc;
+
+void main() {
+    uint gid = gl_GlobalInvocationID.x;
+    uint stride = gl_NumWorkGroups.x * gl_WorkGroupSize.x;
+    uvec4 acc = uvec4(0);
+    for (uint i = gid; i < pc.n_vec4; i += stride) {
+        acc ^= src.data[i];
+    }
+    if ((acc.x ^ acc.y ^ acc.z ^ acc.w) == 0xdeadbeefu) {
+        dst.out_data[gid & 4095u] = acc;
+    }
+}

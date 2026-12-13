@@ -1,0 +1,127 @@
+#version 450
+
+// Polaris10 2D Register-Tiled Q6_K GEMM for small-mid batch (B=4..8):
+// BM=64, BN=8, BK=32, 128 threads (16x8), TM=4, TN=1
+layout(local_size_x = 16, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer Ql { uvec4 q[]; } w_ql;
+layout(set = 0, binding = 1) readonly buffer Qh { uvec4 q[]; } w_qh;
+layout(set = 0, binding = 2) readonly buffer Scales { uvec4 s[]; } w_sc;
+layout(set = 0, binding = 3) readonly buffer D { uint d[]; } w_d;
+layout(set = 0, binding = 4) readonly buffer X { vec4 v[]; } x_buf;
+layout(set = 0, binding = 5) buffer Dst { float v[]; } dst_buf;
+
+layout(push_constant) uniform PC {
+    uint M_rows;
+    uint K_dim;
+    uint n_tokens;
+    uint add_to_dst;
+} pc;
+
+const uint BM = 64u;
+const uint BN = 8u;
+const uint BK = 32u;
+const uint TM = 4u;
+
+shared float s_a[BK][BM + 4u];
+shared float s_b[BK][BN + 4u];
+
+int sbyte(uint word, uint byte_idx) {
+    return bitfieldExtract(int(word), int(byte_idx * 8u), 8);
+}
+
+void main() {
+    uint row_tile = gl_WorkGroupID.x * BM;
+    uint col_tile = gl_WorkGroupID.y * BN;
+    if (row_tile >= pc.M_rows || col_tile >= pc.n_tokens) return;
+
+    uint tx = gl_LocalInvocationID.x;
+    uint ty = gl_LocalInvocationID.y;
+    uint tid = ty * 16u + tx;
+
+    uint nb = pc.K_dim >> 8u;
+    uint n_sub = pc.K_dim >> 5u;
+    uint x_stride_v4 = pc.K_dim >> 2u;
+
+    uint a_row_local = tid >> 1u;     // 0..63
+    uint a_half = tid & 1u;           // 0 (k=0..15) or 1 (k=16..31)
+    uint a_row = row_tile + a_row_local;
+    bool a_row_valid = a_row < pc.M_rows;
+    uint a_k0 = a_half * 16u;
+
+    float acc[TM];
+    for (uint i = 0u; i < TM; ++i) acc[i] = 0.0;
+
+    float cached_d = 0.0;
+    uvec4 cached_sc = uvec4(0u);
+    for (uint k_sub = 0u; k_sub < n_sub; ++k_sub) {
+        uint sub = k_sub & 7u;
+        uint sb = k_sub >> 3u;
+        if (a_row_valid) {
+            uint blk = a_row * nb + sb;
+            if (sub == 0u) {
+                uint d_word = w_d.d[blk >> 1u];
+                cached_d = unpackHalf2x16(d_word >> ((blk & 1u) * 16u)).x;
+                cached_sc = w_sc.s[blk];
+            }
+            uint half_n = sub >> 2u;
+            uint q_part = sub & 3u;
+            uint sc_idx = half_n * 8u + q_part * 2u + a_half;
+            float sc = float(sbyte(cached_sc[sc_idx >> 2u], sc_idx & 3u)) * cached_d;
+
+            uint ql_row_off = half_n * 4u + ((q_part & 1u) * 2u) + a_half;
+            uvec4 ql_v = w_ql.q[blk * 8u + ql_row_off];
+            uint q_shift = (q_part >= 2u) ? 4u : 0u;
+
+            uvec4 qh_v = w_qh.q[blk * 4u + half_n * 2u + a_half];
+            uint h_shift = q_part * 2u;
+
+            for (uint p = 0u; p < 4u; ++p) {
+                uint qlw = ql_v[p];
+                uint qhw = qh_v[p];
+                uint kb = a_k0 + p * 4u;
+                s_a[kb + 0u][a_row_local] = float(int(((qlw >> (0u + q_shift)) & 0xFu) | (((qhw >> (0u + h_shift)) & 3u) << 4u)) - 32) * sc;
+                s_a[kb + 1u][a_row_local] = float(int(((qlw >> (8u + q_shift)) & 0xFu) | (((qhw >> (8u + h_shift)) & 3u) << 4u)) - 32) * sc;
+                s_a[kb + 2u][a_row_local] = float(int(((qlw >> (16u + q_shift)) & 0xFu) | (((qhw >> (16u + h_shift)) & 3u) << 4u)) - 32) * sc;
+                s_a[kb + 3u][a_row_local] = float(int(((qlw >> (24u + q_shift)) & 0xFu) | (((qhw >> (24u + h_shift)) & 3u) << 4u)) - 32) * sc;
+            }
+        } else {
+            for (uint kk = 0u; kk < 16u; ++kk) {
+                s_a[a_k0 + kk][a_row_local] = 0.0;
+            }
+        }
+
+        if (tid < 64u) {
+            uint tok_l = tid >> 3u;
+            uint v4_l = tid & 7u;
+            uint tok = col_tile + tok_l;
+            vec4 xv = (tok < pc.n_tokens) ? x_buf.v[tok * x_stride_v4 + k_sub * 8u + v4_l] : vec4(0.0);
+            uint kb = v4_l * 4u;
+            s_b[kb + 0u][tok_l] = xv.x;
+            s_b[kb + 1u][tok_l] = xv.y;
+            s_b[kb + 2u][tok_l] = xv.z;
+            s_b[kb + 3u][tok_l] = xv.w;
+        }
+
+        barrier();
+
+        for (uint k = 0u; k < BK; ++k) {
+            float bv = s_b[k][ty];
+            for (uint i = 0u; i < TM; ++i) {
+                acc[i] += s_a[k][tx + i * 16u] * bv;
+            }
+        }
+
+        if (k_sub + 1u < n_sub) barrier();
+    }
+
+    uint tok = col_tile + ty;
+    if (tok >= pc.n_tokens) return;
+    for (uint i = 0u; i < TM; ++i) {
+        uint row = row_tile + tx + i * 16u;
+        if (row >= pc.M_rows) continue;
+        uint idx = tok * pc.M_rows + row;
+        if (pc.add_to_dst != 0u) dst_buf.v[idx] += acc[i];
+        else dst_buf.v[idx] = acc[i];
+    }
+}

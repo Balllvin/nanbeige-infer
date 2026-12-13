@@ -1,0 +1,21 @@
+#version 450
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer Src { vec4 v[]; } src_buf;
+layout(set = 0, binding = 1) writeonly buffer Dst { vec4 v[]; } dst_buf;
+
+layout(push_constant) uniform PC {
+    uint n_tokens;
+    uint src_v4;      // 3072 / 4 = 768
+    uint dst_v4;      // 15360 / 4 = 3840
+    uint tap_off_v4;  // tap_idx * 768
+} pc;
+
+void main() {
+    uint gid = gl_GlobalInvocationID.x;
+    uint total = pc.n_tokens * pc.src_v4;
+    if (gid >= total) return;
+    uint tok = gid / pc.src_v4;
+    uint d4 = gid - tok * pc.src_v4;
+    dst_buf.v[tok * pc.dst_v4 + pc.tap_off_v4 + d4] = src_buf.v[gid];
+}

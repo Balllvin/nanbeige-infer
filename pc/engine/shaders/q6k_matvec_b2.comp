@@ -1,0 +1,141 @@
+#version 450
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+// Polaris10 pure-register zero-LDS B=2 Q6_K GEMV
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+layout(constant_id = 0) const uint ROWS_PER_WG = 2u;
+
+layout(set = 0, binding = 0) readonly buffer Ql { uvec4 q[]; } w_ql;
+layout(set = 0, binding = 1) readonly buffer Qh { uvec4 q[]; } w_qh;
+layout(set = 0, binding = 2) readonly buffer Scales { uvec4 s[]; } w_sc;
+layout(set = 0, binding = 3) readonly buffer D { uint d[]; } w_d;
+layout(set = 0, binding = 4) readonly buffer X { vec4 v[]; } x_buf;
+layout(set = 0, binding = 5) buffer Dst { float v[]; } dst_buf;
+
+layout(push_constant) uniform PC {
+    uint M_rows;
+    uint K_dim;
+    uint n_tokens;
+    uint add_to_dst;
+} pc;
+
+int sbyte(uint word, uint byte_idx) {
+    return bitfieldExtract(int(word), int(byte_idx * 8u), 8);
+}
+
+#define Q6_PAIR_DOT4(x0, x1, qlw, q_shift, qhw, h_shift, sc) \
+{ \
+    vec4 qv = vec4( \
+        float(int(((qlw >> (0u + q_shift)) & 0xFu) | (((qhw >> (0u + h_shift)) & 3u) << 4u)) - 32), \
+        float(int(((qlw >> (8u + q_shift)) & 0xFu) | (((qhw >> (8u + h_shift)) & 3u) << 4u)) - 32), \
+        float(int(((qlw >> (16u + q_shift)) & 0xFu) | (((qhw >> (16u + h_shift)) & 3u) << 4u)) - 32), \
+        float(int(((qlw >> (24u + q_shift)) & 0xFu) | (((qhw >> (24u + h_shift)) & 3u) << 4u)) - 32)  \
+    ); \
+    sum0 += dot(x0, qv) * (sc); \
+    sum1 += dot(x1, qv) * (sc); \
+}
+
+void main() {
+    uint row0 = gl_WorkGroupID.x * ROWS_PER_WG;
+    uint tok0 = gl_WorkGroupID.y * 2u;
+    if (row0 >= pc.M_rows || tok0 >= pc.n_tokens) return;
+    uint tok1 = min(tok0 + 1u, pc.n_tokens - 1u);
+    bool has_t1 = (tok0 + 1u) < pc.n_tokens;
+
+    uint tid = gl_LocalInvocationID.x;
+    uint nb = pc.K_dim >> 8u;
+    uint x_stride = pc.K_dim >> 2u;
+    uint x0_base = tok0 * x_stride;
+    uint x1_base = tok1 * x_stride;
+
+    uint sb_lane = tid & 7u;
+    uint sb_group = tid >> 3u;
+    uint half_n = sb_lane >> 2u;
+    uint lg = sb_lane & 3u;
+    uint is = lg >> 1u;
+    uint x_lane_off = half_n * 32u + lg * 2u;
+
+    float acc0[ROWS_PER_WG];
+    float acc1[ROWS_PER_WG];
+    for (uint r = 0u; r < ROWS_PER_WG; ++r) {
+        acc0[r] = 0.0;
+        acc1[r] = 0.0;
+    }
+
+    for (uint sb = sb_group; sb < nb; sb += 8u) {
+        uint x_sb = sb * 64u + x_lane_off;
+        // Load first half into registers, compute second half streaming to keep VGPRs low
+        uint xb0 = x0_base + x_sb;
+        uint xb1 = x1_base + x_sb;
+        vec4 x0_00 = x_buf.v[xb0 + 0u], x0_01 = x_buf.v[xb0 + 1u];
+        vec4 x0_10 = x_buf.v[xb0 + 8u], x0_11 = x_buf.v[xb0 + 9u];
+        vec4 x1_00 = x_buf.v[xb1 + 0u], x1_01 = x_buf.v[xb1 + 1u];
+        vec4 x1_10 = x_buf.v[xb1 + 8u], x1_11 = x_buf.v[xb1 + 9u];
+
+        for (uint r = 0u; r < ROWS_PER_WG; ++r) {
+            uint row = row0 + r;
+            if (row >= pc.M_rows) break;
+            uint blk = row * nb + sb;
+
+            uint d_word = w_d.d[blk >> 1u];
+            float d = unpackHalf2x16(d_word >> ((blk & 1u) * 16u)).x;
+
+            uvec4 sc_v = w_sc.s[blk];
+            uint s_base_w = half_n * 2u;
+            uint w_a = sc_v[s_base_w];
+            uint w_b = sc_v[s_base_w + 1u];
+            float s0 = float(sbyte(w_a, is + 0u));
+            float s1 = float(sbyte(w_a, is + 2u));
+            float s2 = float(sbyte(w_b, is + 0u));
+            float s3 = float(sbyte(w_b, is + 2u));
+
+            uvec4 ql_a = w_ql.q[blk * 8u + half_n * 4u + (lg >> 1u)];
+            uvec4 ql_b = w_ql.q[blk * 8u + half_n * 4u + 2u + (lg >> 1u)];
+            uint ql0_w0 = ql_a[(lg & 1u) * 2u + 0u];
+            uint ql0_w1 = ql_a[(lg & 1u) * 2u + 1u];
+            uint ql1_w0 = ql_b[(lg & 1u) * 2u + 0u];
+            uint ql1_w1 = ql_b[(lg & 1u) * 2u + 1u];
+
+            uvec4 qh_v = w_qh.q[blk * 4u + half_n * 2u + (lg >> 1u)];
+            uint qh_w0 = qh_v[(lg & 1u) * 2u + 0u];
+            uint qh_w1 = qh_v[(lg & 1u) * 2u + 1u];
+
+            float sum0 = 0.0, sum1 = 0.0;
+            Q6_PAIR_DOT4(x0_00, x1_00, ql0_w0, 0u, qh_w0, 0u, s0)
+            Q6_PAIR_DOT4(x0_01, x1_01, ql0_w1, 0u, qh_w1, 0u, s0)
+            Q6_PAIR_DOT4(x0_10, x1_10, ql1_w0, 0u, qh_w0, 2u, s1)
+            Q6_PAIR_DOT4(x0_11, x1_11, ql1_w1, 0u, qh_w1, 2u, s1)
+
+            vec4 t0_a = x_buf.v[xb0 + 16u], t0_b = x_buf.v[xb0 + 17u];
+            vec4 t1_a = x_buf.v[xb1 + 16u], t1_b = x_buf.v[xb1 + 17u];
+            Q6_PAIR_DOT4(t0_a, t1_a, ql0_w0, 4u, qh_w0, 4u, s2)
+            Q6_PAIR_DOT4(t0_b, t1_b, ql0_w1, 4u, qh_w1, 4u, s2)
+
+            vec4 t0_c = x_buf.v[xb0 + 24u], t0_d = x_buf.v[xb0 + 25u];
+            vec4 t1_c = x_buf.v[xb1 + 24u], t1_d = x_buf.v[xb1 + 25u];
+            Q6_PAIR_DOT4(t0_c, t1_c, ql1_w0, 4u, qh_w0, 6u, s3)
+            Q6_PAIR_DOT4(t0_d, t1_d, ql1_w1, 4u, qh_w1, 6u, s3)
+
+            acc0[r] += d * sum0;
+            acc1[r] += d * sum1;
+        }
+    }
+
+    for (uint r = 0u; r < ROWS_PER_WG; ++r) {
+        uint row = row0 + r;
+        if (row >= pc.M_rows) break;
+        float res0 = subgroupAdd(acc0[r]);
+        float res1 = has_t1 ? subgroupAdd(acc1[r]) : 0.0;
+        if (subgroupElect()) {
+            uint idx0 = tok0 * pc.M_rows + row;
+            if (pc.add_to_dst != 0u) dst_buf.v[idx0] += res0;
+            else dst_buf.v[idx0] = res0;
+            if (has_t1) {
+                uint idx1 = tok1 * pc.M_rows + row;
+                if (pc.add_to_dst != 0u) dst_buf.v[idx1] += res1;
+                else dst_buf.v[idx1] = res1;
+            }
+        }
+    }
+}

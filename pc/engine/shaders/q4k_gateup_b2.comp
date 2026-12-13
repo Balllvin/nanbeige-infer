@@ -1,0 +1,165 @@
+#version 450
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+// Polaris10 pure-register zero-LDS B=2 Fused Q4_K Gate + Up + SwiGLU
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+layout(constant_id = 0) const uint ROWS_PER_WG = 1u;
+
+layout(set = 0, binding = 0) readonly buffer GMeta { uvec4 m[]; } g_meta;
+layout(set = 0, binding = 1) readonly buffer GQs { uvec4 q[]; } g_qs;
+layout(set = 0, binding = 2) readonly buffer UMeta { uvec4 m[]; } u_meta;
+layout(set = 0, binding = 3) readonly buffer UQs { uvec4 q[]; } u_qs;
+layout(set = 0, binding = 4) readonly buffer X { vec4 v[]; } x_buf;
+layout(set = 0, binding = 5) writeonly buffer Dst { float v[]; } dst_buf;
+
+layout(push_constant) uniform PC {
+    uint M_rows;
+    uint K_dim;
+    uint n_tokens;
+    uint pad;
+} pc;
+
+void main() {
+    uint row0 = gl_WorkGroupID.x * ROWS_PER_WG;
+    uint tok0 = gl_WorkGroupID.y * 2u;
+    if (row0 >= pc.M_rows || tok0 >= pc.n_tokens) return;
+    uint tok1 = min(tok0 + 1u, pc.n_tokens - 1u);
+    bool has_t1 = (tok0 + 1u) < pc.n_tokens;
+
+    uint tid = gl_LocalInvocationID.x;
+    uint nb = pc.K_dim >> 8u;
+    uint x_stride = pc.K_dim >> 2u;
+    uint x0_base = tok0 * x_stride;
+    uint x1_base = tok1 * x_stride;
+
+    uint sb_lane = tid & 15u;
+    uint sb_group = tid >> 4u;
+    uint chunk = sb_lane >> 2u;
+    uint q_idx = sb_lane & 3u;
+    uint is0 = chunk * 2u;
+    uint qs_uv_off = chunk * 2u + (q_idx >> 1u);
+    bool qs_hi_half = (q_idx & 1u) != 0u;
+    uint x_lane_off = chunk * 16u + q_idx * 2u;
+
+    float acc_g0[ROWS_PER_WG], acc_g1[ROWS_PER_WG];
+    float acc_u0[ROWS_PER_WG], acc_u1[ROWS_PER_WG];
+    for (uint r = 0u; r < ROWS_PER_WG; ++r) {
+        acc_g0[r] = 0.0; acc_g1[r] = 0.0;
+        acc_u0[r] = 0.0; acc_u1[r] = 0.0;
+    }
+
+    for (uint sb = sb_group; sb < nb; sb += 4u) {
+        uint x_blk0 = x0_base + sb * 64u + x_lane_off;
+        vec4 x0_lo0 = x_buf.v[x_blk0 + 0u];
+        vec4 x0_lo1 = x_buf.v[x_blk0 + 1u];
+        vec4 x0_hi0 = x_buf.v[x_blk0 + 8u];
+        vec4 x0_hi1 = x_buf.v[x_blk0 + 9u];
+
+        vec4 s0_lo = x0_lo0 + x0_lo1;
+        vec4 s0_hi = x0_hi0 + x0_hi1;
+        float sum0_lo = (s0_lo.x + s0_lo.y) + (s0_lo.z + s0_lo.w);
+        float sum0_hi = (s0_hi.x + s0_hi.y) + (s0_hi.z + s0_hi.w);
+
+        uint x_blk1 = x1_base + sb * 64u + x_lane_off;
+        vec4 x1_lo0 = x_buf.v[x_blk1 + 0u];
+        vec4 x1_lo1 = x_buf.v[x_blk1 + 1u];
+        vec4 x1_hi0 = x_buf.v[x_blk1 + 8u];
+        vec4 x1_hi1 = x_buf.v[x_blk1 + 9u];
+
+        vec4 s1_lo = x1_lo0 + x1_lo1;
+        vec4 s1_hi = x1_hi0 + x1_hi1;
+        float sum1_lo = (s1_lo.x + s1_lo.y) + (s1_lo.z + s1_lo.w);
+        float sum1_hi = (s1_hi.x + s1_hi.y) + (s1_hi.z + s1_hi.w);
+
+        for (uint r = 0u; r < ROWS_PER_WG; ++r) {
+            uint row = row0 + r;
+            if (row >= pc.M_rows) break;
+            uint blk = row * nb + sb;
+
+            // Gate
+            {
+                uvec4 m = g_meta.m[blk];
+                vec2 dm = unpackHalf2x16(m.x);
+                uvec4 qv4 = g_qs.q[blk * 8u + qs_uv_off];
+                uvec2 qv = qs_hi_half ? qv4.zw : qv4.xy;
+                uint s0 = m.y, s4 = m.z, s8 = m.w;
+                uint sc0, mn0, sc1, mn1;
+                if (chunk < 2u) {
+                    sc0 = (s0 >> (is0 * 8u)) & 0x3Fu;
+                    mn0 = (s4 >> (is0 * 8u)) & 0x3Fu;
+                    sc1 = (s0 >> ((is0 + 1u) * 8u)) & 0x3Fu;
+                    mn1 = (s4 >> ((is0 + 1u) * 8u)) & 0x3Fu;
+                } else {
+                    uint k0 = is0 - 4u;
+                    uint k1 = k0 + 1u;
+                    sc0 = ((s8 >> (k0 * 8u)) & 0xFu) | (((s0 >> (k0 * 8u + 6u)) & 0x3u) << 4u);
+                    mn0 = (((s8 >> (k0 * 8u)) >> 4u) & 0xFu) | (((s4 >> (k0 * 8u + 6u)) & 0x3u) << 4u);
+                    sc1 = ((s8 >> (k1 * 8u)) & 0xFu) | (((s0 >> (k1 * 8u + 6u)) & 0x3u) << 4u);
+                    mn1 = (((s8 >> (k1 * 8u)) >> 4u) & 0xFu) | (((s4 >> (k1 * 8u + 6u)) & 0x3u) << 4u);
+                }
+                uvec2 q_lo = qv & 0x0F0F0F0Fu;
+                uvec2 q_hi = (qv >> 4u) & 0x0F0F0F0Fu;
+                float d0_lo = 0.0, d1_lo = 0.0, d0_hi = 0.0, d1_hi = 0.0;
+                { vec4 w = unpackUnorm4x8(q_lo.x); d0_lo += dot(x0_lo0, w); d1_lo += dot(x1_lo0, w); }
+                { vec4 w = unpackUnorm4x8(q_lo.y); d0_lo += dot(x0_lo1, w); d1_lo += dot(x1_lo1, w); }
+                { vec4 w = unpackUnorm4x8(q_hi.x); d0_hi += dot(x0_hi0, w); d1_hi += dot(x1_hi0, w); }
+                { vec4 w = unpackUnorm4x8(q_hi.y); d0_hi += dot(x0_hi1, w); d1_hi += dot(x1_hi1, w); }
+                float d_eff = dm.x * 255.0;
+                float fsc0 = float(sc0), fsc1 = float(sc1);
+                float fmn0 = dm.y * float(mn0), fmn1 = dm.y * float(mn1);
+                acc_g0[r] += d_eff * (d0_lo * fsc0 + d0_hi * fsc1) - (sum0_lo * fmn0 + sum0_hi * fmn1);
+                acc_g1[r] += d_eff * (d1_lo * fsc0 + d1_hi * fsc1) - (sum1_lo * fmn0 + sum1_hi * fmn1);
+            }
+            // Up
+            {
+                uvec4 m = u_meta.m[blk];
+                vec2 dm = unpackHalf2x16(m.x);
+                uvec4 qv4 = u_qs.q[blk * 8u + qs_uv_off];
+                uvec2 qv = qs_hi_half ? qv4.zw : qv4.xy;
+                uint s0 = m.y, s4 = m.z, s8 = m.w;
+                uint sc0, mn0, sc1, mn1;
+                if (chunk < 2u) {
+                    sc0 = (s0 >> (is0 * 8u)) & 0x3Fu;
+                    mn0 = (s4 >> (is0 * 8u)) & 0x3Fu;
+                    sc1 = (s0 >> ((is0 + 1u) * 8u)) & 0x3Fu;
+                    mn1 = (s4 >> ((is0 + 1u) * 8u)) & 0x3Fu;
+                } else {
+                    uint k0 = is0 - 4u;
+                    uint k1 = k0 + 1u;
+                    sc0 = ((s8 >> (k0 * 8u)) & 0xFu) | (((s0 >> (k0 * 8u + 6u)) & 0x3u) << 4u);
+                    mn0 = (((s8 >> (k0 * 8u)) >> 4u) & 0xFu) | (((s4 >> (k0 * 8u + 6u)) & 0x3u) << 4u);
+                    sc1 = ((s8 >> (k1 * 8u)) & 0xFu) | (((s0 >> (k1 * 8u + 6u)) & 0x3u) << 4u);
+                    mn1 = (((s8 >> (k1 * 8u)) >> 4u) & 0xFu) | (((s4 >> (k1 * 8u + 6u)) & 0x3u) << 4u);
+                }
+                uvec2 q_lo = qv & 0x0F0F0F0Fu;
+                uvec2 q_hi = (qv >> 4u) & 0x0F0F0F0Fu;
+                float d0_lo = 0.0, d1_lo = 0.0, d0_hi = 0.0, d1_hi = 0.0;
+                { vec4 w = unpackUnorm4x8(q_lo.x); d0_lo += dot(x0_lo0, w); d1_lo += dot(x1_lo0, w); }
+                { vec4 w = unpackUnorm4x8(q_lo.y); d0_lo += dot(x0_lo1, w); d1_lo += dot(x1_lo1, w); }
+                { vec4 w = unpackUnorm4x8(q_hi.x); d0_hi += dot(x0_hi0, w); d1_hi += dot(x1_hi0, w); }
+                { vec4 w = unpackUnorm4x8(q_hi.y); d0_hi += dot(x0_hi1, w); d1_hi += dot(x1_hi1, w); }
+                float d_eff = dm.x * 255.0;
+                float fsc0 = float(sc0), fsc1 = float(sc1);
+                float fmn0 = dm.y * float(mn0), fmn1 = dm.y * float(mn1);
+                acc_u0[r] += d_eff * (d0_lo * fsc0 + d0_hi * fsc1) - (sum0_lo * fmn0 + sum0_hi * fmn1);
+                acc_u1[r] += d_eff * (d1_lo * fsc0 + d1_hi * fsc1) - (sum1_lo * fmn0 + sum1_hi * fmn1);
+            }
+        }
+    }
+
+    for (uint r = 0u; r < ROWS_PER_WG; ++r) {
+        uint row = row0 + r;
+        if (row >= pc.M_rows) break;
+        float g0 = subgroupAdd(acc_g0[r]);
+        float u0 = subgroupAdd(acc_u0[r]);
+        float g1 = has_t1 ? subgroupAdd(acc_g1[r]) : 0.0;
+        float u1 = has_t1 ? subgroupAdd(acc_u1[r]) : 0.0;
+        if (subgroupElect()) {
+            dst_buf.v[tok0 * pc.M_rows + row] = (g0 / (1.0 + exp(-g0))) * u0;
+            if (has_t1) {
+                dst_buf.v[tok1 * pc.M_rows + row] = (g1 / (1.0 + exp(-g1))) * u1;
+            }
+        }
+    }
+}

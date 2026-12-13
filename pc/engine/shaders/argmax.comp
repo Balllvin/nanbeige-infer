@@ -1,0 +1,80 @@
+#version 450
+#extension GL_KHR_shader_subgroup_basic : require
+
+// Two-stage or single-WG argmax over logits[n_vocab] for n_tokens rows
+// Stage 0: grid (num_chunks, n_tokens, 1) -> partial_val[tok][chunk], partial_idx[tok][chunk]
+// Stage 1: grid (1, n_tokens, 1) -> out_id[tok]
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer Logits { float v[]; } logits;
+layout(set = 0, binding = 1) buffer PartialVal { float v[]; } pval;
+layout(set = 0, binding = 2) buffer PartialIdx { int v[]; } pidx;
+layout(set = 0, binding = 3) writeonly buffer OutId { int v[]; } out_id;
+
+layout(push_constant) uniform PC {
+    uint n_vocab;
+    uint n_tokens;
+    uint num_chunks;
+    uint stage; // 0 = reduce logits -> partials; 1 = reduce partials -> out_id
+} pc;
+
+shared float s_val[256];
+shared int s_idx[256];
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint tok = gl_WorkGroupID.y;
+    if (tok >= pc.n_tokens) return;
+
+    float best_v = -1e38;
+    int best_i = 0;
+
+    if (pc.stage == 0u) {
+        uint chunk = gl_WorkGroupID.x;
+        uint start = chunk * 1024u + tid;
+        uint base = tok * pc.n_vocab;
+        for (uint k = 0u; k < 4u; ++k) {
+            uint i = start + k * 256u;
+            if (i < pc.n_vocab) {
+                float val = logits.v[base + i];
+                if (val > best_v) {
+                    best_v = val;
+                    best_i = int(i);
+                }
+            }
+        }
+    } else {
+        uint base = tok * pc.num_chunks;
+        for (uint i = tid; i < pc.num_chunks; i += 256u) {
+            float val = pval.v[base + i];
+            if (val > best_v) {
+                best_v = val;
+                best_i = pidx.v[base + i];
+            }
+        }
+    }
+
+    s_val[tid] = best_v;
+    s_idx[tid] = best_i;
+    barrier();
+
+    for (uint s = 128u; s > 0u; s >>= 1u) {
+        if (tid < s) {
+            if (s_val[tid + s] > s_val[tid]) {
+                s_val[tid] = s_val[tid + s];
+                s_idx[tid] = s_idx[tid + s];
+            }
+        }
+        barrier();
+    }
+
+    if (tid == 0u) {
+        if (pc.stage == 0u) {
+            uint dst = tok * pc.num_chunks + gl_WorkGroupID.x;
+            pval.v[dst] = s_val[0];
+            pidx.v[dst] = s_idx[0];
+        } else {
+            out_id.v[tok] = s_idx[0];
+        }
+    }
+}

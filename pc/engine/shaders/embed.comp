@@ -1,0 +1,64 @@
+#version 450
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer Meta { uvec4 m[]; } w_meta;
+layout(set = 0, binding = 1) readonly buffer Qs { uvec4 q[]; } w_qs;
+layout(set = 0, binding = 2) readonly buffer Tokens { int ids[]; } tok_ids;
+layout(set = 0, binding = 3) writeonly buffer Out { vec4 y[]; } dst;
+
+layout(push_constant) uniform PC {
+    uint n_tokens;
+    uint n_embd;
+    uint nb_per_row;
+    uint pad;
+} pc;
+
+void main() {
+    uint sb = gl_WorkGroupID.x;
+    uint tok = gl_WorkGroupID.y;
+    uint t = gl_LocalInvocationID.x;
+    if (tok >= pc.n_tokens || sb >= pc.nb_per_row) return;
+
+    uint row = uint(tok_ids.ids[tok]);
+    uint blk = row * pc.nb_per_row + sb;
+
+    uvec4 m = w_meta.m[blk];
+    vec2 dm = unpackHalf2x16(m.x);
+    float d = dm.x;
+    float dmin = dm.y;
+
+    uint s0 = m.y, s4 = m.z, s8 = m.w;
+    uint chunk = t >> 4;          // 0..3
+    uint sub = (t >> 3) & 1u;     // 0=low, 1=high
+    uint is = chunk * 2u + sub;   // 0..7
+
+    uint sc, mn;
+    if (is < 4u) {
+        sc = (s0 >> (is * 8u)) & 0x3Fu;
+        mn = (s4 >> (is * 8u)) & 0x3Fu;
+    } else {
+        uint k = is - 4u;
+        sc = ((s8 >> (k * 8u)) & 0xFu) | (((s0 >> (k * 8u + 6u)) & 0x3u) << 4u);
+        mn = (((s8 >> (k * 8u)) >> 4u) & 0xFu) | (((s4 >> (k * 8u + 6u)) & 0x3u) << 4u);
+    }
+
+    float d_sc = d * float(sc);
+    float m_mn = dmin * float(mn);
+
+    // 4 consecutive bytes in qs[blk*8 + chunk*2 + half], where half = (t%8 >= 4)
+    uint l_blk = t & 7u; // 0..7 (each thread reads 4 bytes = 4 nibbles)
+    uint q_word_idx = blk * 32u + chunk * 8u + l_blk;
+    // Wait: w_qs is uvec4[] (4 uints per uvec4, 8 uvec4 per blk = 32 uints per blk)
+    uvec4 qv = w_qs.q[blk * 8u + chunk * 2u + (l_blk >> 2u)];
+    uint word = qv[l_blk & 3u];
+    uint shift = sub * 4u;
+
+    vec4 val;
+    val.x = float((word >> (0u + shift)) & 0xFu) * d_sc - m_mn;
+    val.y = float((word >> (8u + shift)) & 0xFu) * d_sc - m_mn;
+    val.z = float((word >> (16u + shift)) & 0xFu) * d_sc - m_mn;
+    val.w = float((word >> (24u + shift)) & 0xFu) * d_sc - m_mn;
+
+    uint out_vec4_idx = tok * (pc.n_embd >> 2u) + sb * 64u + chunk * 16u + sub * 8u + l_blk;
+    dst.y[out_vec4_idx] = val;
+}

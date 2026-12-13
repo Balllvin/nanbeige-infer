@@ -1,0 +1,40 @@
+#version 450
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) writeonly buffer Out { float data[]; } dst;
+
+layout(push_constant) uniform PC {
+    uint loops;
+    uint pad;
+} pc;
+
+void main() {
+    uint gid = gl_GlobalInvocationID.x;
+    float a0 = 1.0001 + float(gid & 7u) * 1e-4;
+    float a1 = 1.0002, a2 = 1.0003, a3 = 1.0004;
+    float a4 = 1.0005, a5 = 1.0006, a6 = 1.0007, a7 = 1.0008;
+    const float c = 0.99999;
+    const float b = 1e-6;
+    for (uint i = 0; i < pc.loops; ++i) {
+        a0 = a0 * c + b; a1 = a1 * c + b; a2 = a2 * c + b; a3 = a3 * c + b;
+        a4 = a4 * c + b; a5 = a5 * c + b; a6 = a6 * c + b; a7 = a7 * c + b;
+        a0 = a0 * c + b; a1 = a1 * c + b; a2 = a2 * c + b; a3 = a3 * c + b;
+        a4 = a4 * c + b; a5 = a5 * c + b; a6 = a6 * c + b; a7 = a7 * c + b;
+        a0 = a0 * c + b; a1 = a1 * c + b; a2 = a2 * c + b; a3 = a3 * c + b;
+        a4 = a4 * c + b; a5 = a5 * c + b; a6 = a6 * c + b; a7 = a7 * c + b;
+        a0 = a0 * c + b; a1 = a1 * c + b; a2 = a2 * c + b; a3 = a3 * c + b;
+        a4 = a4 * c + b; a5 = a5 * c + b; a6 = a6 * c + b; a7 = a7 * c + b;
+        a0 = a0 * c + b; a1 = a1 * c + b; a2 = a2 * c + b; a3 = a3 * c + b;
+        a4 = a4 * c + b; a5 = a5 * c + b; a6 = a6 * c + b; a7 = a7 * c + b;
+        a0 = a0 * c + b; a1 = a1 * c + b; a2 = a2 * c + b; a3 = a3 * c + b;
+        a4 = a4 * c + b; a5 = a5 * c + b; a6 = a6 * c + b; a7 = a7 * c + b;
+        a0 = a0 * c + b; a1 = a1 * c + b; a2 = a2 * c + b; a3 = a3 * c + b;
+        a4 = a4 * c + b; a5 = a5 * c + b; a6 = a6 * c + b; a7 = a7 * c + b;
+        a0 = a0 * c + b; a1 = a1 * c + b; a2 = a2 * c + b; a3 = a3 * c + b;
+        a4 = a4 * c + b; a5 = a5 * c + b; a6 = a6 * c + b; a7 = a7 * c + b;
+    }
+    float s = a0 + a1 + a2 + a3 + a4 + a5 + a6 + a7;
+    if (s == -12345.0) {
+        dst.data[gid & 65535u] = s;
+    }
+}

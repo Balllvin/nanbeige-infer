@@ -1,0 +1,49 @@
+#version 450
+// DFlash2 2-tap causal grouped depthwise conv1d (kernel=2, group_size=16)
+// Grid: (n_embd / 256 = 12, n_tokens, 1), local_size_x = 256
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer Hidden { float v[]; } h_buf;
+layout(set = 0, binding = 1) readonly buffer Dyn { float v[]; } dyn_buf;
+layout(set = 0, binding = 2) readonly buffer Base { float v[]; } base_buf;
+layout(set = 0, binding = 3) buffer Res { float v[]; } res_buf;
+layout(set = 0, binding = 4) writeonly buffer Out { float v[]; } out_buf;
+
+layout(push_constant) uniform PC {
+    uint n_tokens;
+    uint n_embd;       // 3072
+    uint block_size;   // 8
+    uint side;         // 0 = pre, 1 = post (+ add to res_buf)
+} pc;
+
+void main() {
+    uint d = gl_GlobalInvocationID.x;
+    uint tok = gl_GlobalInvocationID.y;
+    if (d >= pc.n_embd || tok >= pc.n_tokens) return;
+
+    const uint kernel_size = 2u;
+    const uint group_size = 16u;
+    uint n_groups = pc.n_embd / group_size; // 192
+    uint g = d / group_size;
+    uint dyn_stride = 2u * kernel_size * n_groups; // 768
+    uint t_in_blk = tok % pc.block_size;
+
+    uint dyn_side_off = tok * dyn_stride + pc.side * (kernel_size * n_groups) + g;
+    uint base_side_off = pc.side * (kernel_size * pc.n_embd) + d;
+
+    float w0 = dyn_buf.v[dyn_side_off + 0u * n_groups] + base_buf.v[base_side_off + 0u * pc.n_embd];
+    float val = w0 * h_buf.v[tok * pc.n_embd + d];
+
+    if (t_in_blk >= 1u) {
+        float w1 = dyn_buf.v[dyn_side_off + 1u * n_groups] + base_buf.v[base_side_off + 1u * pc.n_embd];
+        val += w1 * h_buf.v[(tok - 1u) * pc.n_embd + d];
+    }
+
+    if (pc.side != 0u) {
+        float r = res_buf.v[tok * pc.n_embd + d] + val;
+        res_buf.v[tok * pc.n_embd + d] = r;
+        out_buf.v[tok * pc.n_embd + d] = r;
+    } else {
+        out_buf.v[tok * pc.n_embd + d] = val;
+    }
+}

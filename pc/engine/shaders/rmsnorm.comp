@@ -1,0 +1,79 @@
+#version 450
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+
+layout(local_size_x = 384, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) buffer X { vec4 data[]; } x_buf;
+layout(set = 0, binding = 1) readonly buffer Res { vec4 data[]; } res_buf;
+layout(set = 0, binding = 2) readonly buffer W { vec4 data[]; } w_buf;
+layout(set = 0, binding = 3) writeonly buffer Out { vec4 data[]; } out_buf;
+layout(set = 0, binding = 4) writeonly buffer Sum32 { float data[]; } sum32_buf;
+
+layout(push_constant) uniform PC {
+    uint n_tokens;
+    uint n_embd;      // 3072 (768 vec4s -> 2 vec4s per thread in 384-thread WG)
+    uint mode;        // 0 = out = rmsnorm(x)*w; 1 = x += res; out = rmsnorm(x)*w
+    uint write_sum32; // 1 = write per-32 sums
+    float eps;
+} pc;
+
+shared float s_wave_sum[6];
+
+void main() {
+    uint tok = gl_WorkGroupID.x;
+    uint tid = gl_LocalInvocationID.x;
+    if (tok >= pc.n_tokens) return;
+
+    uint n_vec4 = pc.n_embd >> 2u;
+    uint base = tok * n_vec4;
+    uint i0 = tid * 2u;
+    uint i1 = i0 + 1u;
+
+    vec4 v0 = (i0 < n_vec4) ? x_buf.data[base + i0] : vec4(0.0);
+    vec4 v1 = (i1 < n_vec4) ? x_buf.data[base + i1] : vec4(0.0);
+
+    if (pc.mode == 1u) {
+        if (i0 < n_vec4) {
+            v0 += res_buf.data[base + i0];
+            x_buf.data[base + i0] = v0;
+        }
+        if (i1 < n_vec4) {
+            v1 += res_buf.data[base + i1];
+            x_buf.data[base + i1] = v1;
+        }
+    }
+
+    float ss = dot(v0, v0) + dot(v1, v1);
+    float wsum = subgroupAdd(ss);
+    if (subgroupElect()) {
+        s_wave_sum[gl_SubgroupID] = wsum;
+    }
+    barrier();
+
+    float total_ss = s_wave_sum[0] + s_wave_sum[1] + s_wave_sum[2] +
+                     s_wave_sum[3] + s_wave_sum[4] + s_wave_sum[5];
+    float inv_rms = inversesqrt(total_ss / float(pc.n_embd) + pc.eps);
+
+    vec4 o0 = vec4(0.0);
+    vec4 o1 = vec4(0.0);
+    if (i0 < n_vec4) {
+        o0 = v0 * inv_rms * w_buf.data[i0];
+        out_buf.data[base + i0] = o0;
+    }
+    if (i1 < n_vec4) {
+        o1 = v1 * inv_rms * w_buf.data[i1];
+        out_buf.data[base + i1] = o1;
+    }
+
+    if (pc.write_sum32 != 0u && i0 < n_vec4) {
+        float s32 = (o0.x + o0.y + o0.z + o0.w) + (o1.x + o1.y + o1.z + o1.w);
+        s32 += subgroupShuffleXor(s32, 1u);
+        s32 += subgroupShuffleXor(s32, 2u);
+        if ((tid & 3u) == 0u) {
+            uint blk32 = tid >> 2u;
+            sum32_buf.data[tok * (pc.n_embd >> 5u) + blk32] = s32;
+        }
+    }
+}

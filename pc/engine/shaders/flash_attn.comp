@@ -1,0 +1,254 @@
+#version 450
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+
+// Zero-s_kv Coalesced 6-Head Paged 4-bit KV FlashAttention with Split-K + inverse H64 FWHT
+// - Reads K & V once per KV head per page (halves global memory traffic vs 3-head split)
+// - Coalesced quarter-wave K loads (tok_t = lane >> 2, blk = lane & 3)
+// - Direct-Register P.V from VQs (total LDS ~3.5 KB)
+// Grid: (n_head_kv, n_tokens = B, num_splits)
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer QBuf { float v[]; } q_buf;
+layout(set = 0, binding = 1) readonly buffer KQs { uvec4 v[]; } k_qs;
+layout(set = 0, binding = 2) readonly buffer KD { uint v[]; } k_d;
+layout(set = 0, binding = 3) readonly buffer VQs { uint v[]; } v_qs;
+layout(set = 0, binding = 4) readonly buffer VD { uint v[]; } v_d;
+layout(set = 0, binding = 5) readonly buffer PageTable { int v[]; } page_table;
+layout(set = 0, binding = 6) readonly buffer SeqMeta { int v[]; } seq_meta;
+layout(set = 0, binding = 7) writeonly buffer Out { float v[]; } out_buf;
+layout(set = 0, binding = 8) writeonly buffer Partial { float v[]; } partial_buf;
+
+layout(push_constant) uniform PC {
+    uint n_tokens;
+    uint n_head;
+    uint n_head_kv;
+    uint layer_kv;
+    uint layer_stride_qs;
+    uint layer_stride_d;
+    uint max_pages_per_seq;
+    uint num_splits;
+    uint use_hadamard;
+    float scale;
+} pc;
+
+shared float s_q[6][129];
+shared float s_p[6][16];
+
+void fwht_64(inout float x, uint lane) {
+    for (uint b = 0u; b < 6u; ++b) {
+        uint mask = 1u << b;
+        float peer = subgroupShuffleXor(x, mask);
+        x = ((lane & mask) == 0u) ? (x + peer) : (peer - x);
+    }
+    x *= 0.125;
+}
+
+void main() {
+    uint kv_h = gl_WorkGroupID.x;
+    uint tok = gl_WorkGroupID.y;
+    uint split_id = gl_WorkGroupID.z;
+    uint lane = gl_LocalInvocationID.x;
+    if (kv_h >= pc.n_head_kv || tok >= pc.n_tokens) return;
+
+    uint kv_len = uint(seq_meta.v[tok * 4u + 0u]);
+    int q_pos = seq_meta.v[tok * 4u + 1u];
+    uint seq_idx = uint(seq_meta.v[tok * 4u + 2u]);
+
+    uint total_pages = (kv_len + 15u) >> 4u;
+    uint pages_per_split = (total_pages + pc.num_splits - 1u) / pc.num_splits;
+    uint p_beg = split_id * pages_per_split;
+    uint p_end = min(total_pages, p_beg + pages_per_split);
+
+    uint gqa = pc.n_head / pc.n_head_kv; // 6
+    uint q_base = tok * (pc.n_head * 128u) + kv_h * gqa * 128u;
+    for (uint g = 0u; g < 6u; ++g) {
+        s_q[g][lane] = q_buf.v[q_base + g * 128u + lane] * pc.scale;
+        s_q[g][lane + 64u] = q_buf.v[q_base + g * 128u + lane + 64u] * pc.scale;
+    }
+    subgroupBarrier();
+
+    float m_val[6];
+    float l_val[6];
+    float o0[6];
+    float o1[6];
+    for (uint g = 0u; g < 6u; ++g) {
+        m_val[g] = -1e30;
+        l_val[g] = 0.0;
+        o0[g] = 0.0;
+        o1[g] = 0.0;
+    }
+
+    uint tok_t = lane >> 2u;   // 0..15
+    uint blk = lane & 3u;      // 0..3
+    uint base = blk * 32u;
+    uint pt_base = seq_idx * pc.max_pages_per_seq;
+    uint kv_layer_qs = pc.layer_kv * pc.layer_stride_qs + kv_h * 64u;
+    uint kv_layer_d  = pc.layer_kv * pc.layer_stride_d  + kv_h * 32u;
+    uint k_qs_off = kv_layer_qs + tok_t * 4u + blk;
+    uint k_d_off  = kv_layer_d  + tok_t * 2u + (blk >> 1u);
+    uint d_shift = (blk & 1u) * 16u;
+
+    uint v_blk0 = lane >> 5u;          // 0 or 1
+    uint v_blk1 = v_blk0 + 2u;         // 2 or 3
+    uint v_word = (lane & 15u) >> 2u;  // 0..3
+    uint v_sh   = ((lane & 3u) << 3u) + (((lane & 16u) != 0u) ? 4u : 0u);
+    uint vd_sh  = v_blk0 * 16u;
+
+    for (uint p = p_beg; p < p_end; ++p) {
+        if (int(p * 16u) > q_pos) break;
+        uint page_id = uint(page_table.v[pt_base + p]);
+        uint valid_n = min(16u, kv_len - p * 16u);
+        int kv_pos = int(p * 16u + tok_t);
+        bool valid = (tok_t < valid_n) && (kv_pos <= q_pos);
+
+        float s0 = 0.0, s1 = 0.0, s2 = 0.0, s3 = 0.0, s4 = 0.0, s5 = 0.0;
+        if (valid) {
+            uvec4 kqv = k_qs.v[k_qs_off + page_id * (pc.n_head_kv * 64u)];
+            float kd = unpackHalf2x16(k_d.v[k_d_off + page_id * (pc.n_head_kv * 32u)] >> d_shift).x;
+            for (uint w = 0u; w < 4u; ++w) {
+                uint word = kqv[w];
+                uint c = base + w * 4u;
+                float k0 = float(int(word & 0xFu) - 8);
+                float k1 = float(int((word >> 4u) & 0xFu) - 8);
+                float k2 = float(int((word >> 8u) & 0xFu) - 8);
+                float k3 = float(int((word >> 12u) & 0xFu) - 8);
+                s0 += s_q[0][c + 0u] * k0 + s_q[0][c + 16u] * k1 + s_q[0][c + 1u] * k2 + s_q[0][c + 17u] * k3;
+                s1 += s_q[1][c + 0u] * k0 + s_q[1][c + 16u] * k1 + s_q[1][c + 1u] * k2 + s_q[1][c + 17u] * k3;
+                s2 += s_q[2][c + 0u] * k0 + s_q[2][c + 16u] * k1 + s_q[2][c + 1u] * k2 + s_q[2][c + 17u] * k3;
+                s3 += s_q[3][c + 0u] * k0 + s_q[3][c + 16u] * k1 + s_q[3][c + 1u] * k2 + s_q[3][c + 17u] * k3;
+                s4 += s_q[4][c + 0u] * k0 + s_q[4][c + 16u] * k1 + s_q[4][c + 1u] * k2 + s_q[4][c + 17u] * k3;
+                s5 += s_q[5][c + 0u] * k0 + s_q[5][c + 16u] * k1 + s_q[5][c + 1u] * k2 + s_q[5][c + 17u] * k3;
+
+                float k4 = float(int((word >> 16u) & 0xFu) - 8);
+                float k5 = float(int((word >> 20u) & 0xFu) - 8);
+                float k6 = float(int((word >> 24u) & 0xFu) - 8);
+                float k7 = float(int((word >> 28u) & 0xFu) - 8);
+                s0 += s_q[0][c + 2u] * k4 + s_q[0][c + 18u] * k5 + s_q[0][c + 3u] * k6 + s_q[0][c + 19u] * k7;
+                s1 += s_q[1][c + 2u] * k4 + s_q[1][c + 18u] * k5 + s_q[1][c + 3u] * k6 + s_q[1][c + 19u] * k7;
+                s2 += s_q[2][c + 2u] * k4 + s_q[2][c + 18u] * k5 + s_q[2][c + 3u] * k6 + s_q[2][c + 19u] * k7;
+                s3 += s_q[3][c + 2u] * k4 + s_q[3][c + 18u] * k5 + s_q[3][c + 3u] * k6 + s_q[3][c + 19u] * k7;
+                s4 += s_q[4][c + 2u] * k4 + s_q[4][c + 18u] * k5 + s_q[4][c + 3u] * k6 + s_q[4][c + 19u] * k7;
+                s5 += s_q[5][c + 2u] * k4 + s_q[5][c + 18u] * k5 + s_q[5][c + 3u] * k6 + s_q[5][c + 19u] * k7;
+            }
+            s0 *= kd; s1 *= kd; s2 *= kd; s3 *= kd; s4 *= kd; s5 *= kd;
+        }
+        s0 += subgroupShuffleXor(s0, 1u); s0 += subgroupShuffleXor(s0, 2u);
+        s1 += subgroupShuffleXor(s1, 1u); s1 += subgroupShuffleXor(s1, 2u);
+        s2 += subgroupShuffleXor(s2, 1u); s2 += subgroupShuffleXor(s2, 2u);
+        s3 += subgroupShuffleXor(s3, 1u); s3 += subgroupShuffleXor(s3, 2u);
+        s4 += subgroupShuffleXor(s4, 1u); s4 += subgroupShuffleXor(s4, 2u);
+        s5 += subgroupShuffleXor(s5, 1u); s5 += subgroupShuffleXor(s5, 2u);
+
+        float scores[6];
+        scores[0] = valid ? s0 : -1e30;
+        scores[1] = valid ? s1 : -1e30;
+        scores[2] = valid ? s2 : -1e30;
+        scores[3] = valid ? s3 : -1e30;
+        scores[4] = valid ? s4 : -1e30;
+        scores[5] = valid ? s5 : -1e30;
+
+        for (uint g = 0u; g < 6u; ++g) {
+            float b_max = scores[g];
+            b_max = max(b_max, subgroupShuffleXor(b_max, 4u));
+            b_max = max(b_max, subgroupShuffleXor(b_max, 8u));
+            b_max = max(b_max, subgroupShuffleXor(b_max, 16u));
+            b_max = max(b_max, subgroupShuffleXor(b_max, 32u));
+
+            float m_new = max(m_val[g], b_max);
+            float alpha = (l_val[g] > 0.0) ? exp(m_val[g] - m_new) : 0.0;
+            float p_val = (scores[g] > -1e20) ? exp(scores[g] - m_new) : 0.0;
+
+            float p_sum = p_val;
+            p_sum += subgroupShuffleXor(p_sum, 4u);
+            p_sum += subgroupShuffleXor(p_sum, 8u);
+            p_sum += subgroupShuffleXor(p_sum, 16u);
+            p_sum += subgroupShuffleXor(p_sum, 32u);
+
+            m_val[g] = m_new;
+            l_val[g] = l_val[g] * alpha + p_sum;
+            o0[g] *= alpha;
+            o1[g] *= alpha;
+            if (blk == 0u) {
+                s_p[g][tok_t] = p_val;
+            }
+        }
+        subgroupBarrier();
+
+        uint page_qs_base = ((kv_layer_qs + page_id * (pc.n_head_kv * 64u)) << 2u) + v_word;
+        uint page_d_base  = kv_layer_d + page_id * (pc.n_head_kv * 32u);
+
+        if (valid_n == 16u) {
+            for (uint t = 0u; t < 16u; t += 2u) {
+                uint qb0 = page_qs_base + (t << 4u);
+                uint db0 = page_d_base + (t << 1u);
+                uint w0a = v_qs.v[qb0 + (v_blk0 << 2u)];
+                uint w1a = v_qs.v[qb0 + (v_blk1 << 2u)];
+                float vd0a = unpackHalf2x16(v_d.v[db0 + 0u] >> vd_sh).x;
+                float vd1a = unpackHalf2x16(v_d.v[db0 + 1u] >> vd_sh).x;
+                float v0a = float(int((w0a >> v_sh) & 0xFu) - 8) * vd0a;
+                float v1a = float(int((w1a >> v_sh) & 0xFu) - 8) * vd1a;
+
+                uint qb1 = qb0 + 16u;
+                uint db1 = db0 + 2u;
+                uint w0b = v_qs.v[qb1 + (v_blk0 << 2u)];
+                uint w1b = v_qs.v[qb1 + (v_blk1 << 2u)];
+                float vd0b = unpackHalf2x16(v_d.v[db1 + 0u] >> vd_sh).x;
+                float vd1b = unpackHalf2x16(v_d.v[db1 + 1u] >> vd_sh).x;
+                float v0b = float(int((w0b >> v_sh) & 0xFu) - 8) * vd0b;
+                float v1b = float(int((w1b >> v_sh) & 0xFu) - 8) * vd1b;
+
+                for (uint g = 0u; g < 6u; ++g) {
+                    float pa = s_p[g][t + 0u];
+                    float pb = s_p[g][t + 1u];
+                    o0[g] += pa * v0a + pb * v0b;
+                    o1[g] += pa * v1a + pb * v1b;
+                }
+            }
+        } else {
+            for (uint t = 0u; t < valid_n; ++t) {
+                uint qb = page_qs_base + (t << 4u);
+                uint db = page_d_base + (t << 1u);
+                uint w0 = v_qs.v[qb + (v_blk0 << 2u)];
+                uint w1 = v_qs.v[qb + (v_blk1 << 2u)];
+                float vd0 = unpackHalf2x16(v_d.v[db + 0u] >> vd_sh).x;
+                float vd1 = unpackHalf2x16(v_d.v[db + 1u] >> vd_sh).x;
+                float v0 = float(int((w0 >> v_sh) & 0xFu) - 8) * vd0;
+                float v1 = float(int((w1 >> v_sh) & 0xFu) - 8) * vd1;
+                for (uint g = 0u; g < 6u; ++g) {
+                    float p_t = s_p[g][t];
+                    o0[g] += p_t * v0;
+                    o1[g] += p_t * v1;
+                }
+            }
+        }
+        subgroupBarrier();
+    }
+
+    if (pc.num_splits == 1u) {
+        for (uint g = 0u; g < 6u; ++g) {
+            float inv_l = (l_val[g] > 0.0) ? (1.0 / l_val[g]) : 0.0;
+            float v0 = o0[g] * inv_l;
+            float v1 = o1[g] * inv_l;
+            if (pc.use_hadamard != 0u) {
+                fwht_64(v0, lane);
+                fwht_64(v1, lane);
+            }
+            uint dst = q_base + g * 128u;
+            out_buf.v[dst + lane] = v0;
+            out_buf.v[dst + lane + 64u] = v1;
+        }
+    } else {
+        for (uint g = 0u; g < 6u; ++g) {
+            uint h = kv_h * gqa + g;
+            uint p_idx = ((tok * pc.n_head + h) * pc.num_splits + split_id) * 130u;
+            if (lane == 0u) {
+                partial_buf.v[p_idx + 0u] = m_val[g];
+                partial_buf.v[p_idx + 1u] = l_val[g];
+            }
+            partial_buf.v[p_idx + 2u + lane] = o0[g];
+            partial_buf.v[p_idx + 2u + lane + 64u] = o1[g];
+        }
+    }
+}

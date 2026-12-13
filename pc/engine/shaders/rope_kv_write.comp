@@ -1,0 +1,202 @@
+#version 450
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+
+// Fused RoPE (NORM adjacent pairs) + optional FWHT (H128 for Q/K, H64 for V) + q4_0 KV cache write
+// Grid: (n_q_heads + n_kv_heads = 56, n_tokens, 1), local_size_x = 64 (1 wavefront per head!)
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer QIn { float v[]; } q_in;
+layout(set = 0, binding = 1) readonly buffer KIn { float v[]; } k_in;
+layout(set = 0, binding = 2) readonly buffer VIn { float v[]; } v_in;
+layout(set = 0, binding = 3) writeonly buffer QOut { float v[]; } q_out;
+layout(set = 0, binding = 4) writeonly buffer KQs { uvec4 v[]; } k_qs;
+layout(set = 0, binding = 5) writeonly buffer KD { uint v[]; } k_d;
+layout(set = 0, binding = 6) writeonly buffer VQs { uvec4 v[]; } v_qs;
+layout(set = 0, binding = 7) writeonly buffer VD { uint v[]; } v_d;
+layout(set = 0, binding = 8) readonly buffer Pos { int v[]; } pos_buf;
+layout(set = 0, binding = 9) readonly buffer Slots { int v[]; } slot_buf; // page_id * 16 + tok_in_page
+
+layout(push_constant) uniform PC {
+    uint n_tokens;
+    uint n_head;       // 48
+    uint n_head_kv;    // 8
+    uint layer_kv;     // 0..21 within current loop slab
+    uint page_stride;  // n_head_kv * 16 * 4 = 512 uvec4s per page per layer (Wait: 16*8*4=512 uvec4s)
+    uint layer_stride_qs; // total_pages * 512 uvec4s
+    uint layer_stride_d;  // total_pages * 256 uint32s
+    uint use_hadamard;
+    float rope_theta;  // 120000000.0
+} pc;
+
+shared uint s_bytes[128];
+
+void fwht_64(inout float x, uint lane) {
+    for (uint b = 0u; b < 6u; ++b) {
+        uint mask = 1u << b;
+        float peer = subgroupShuffleXor(x, mask);
+        x = ((lane & mask) == 0u) ? (x + peer) : (peer - x);
+    }
+    x *= 0.125;
+}
+
+void fwht_128(inout float x0, inout float x1, uint lane) {
+    // x0 at index lane, x1 at index lane + 64
+    float a = x0 + x1;
+    float b = x0 - x1;
+    for (uint bit = 0u; bit < 6u; ++bit) {
+        uint mask = 1u << bit;
+        float pa = subgroupShuffleXor(a, mask);
+        float pb = subgroupShuffleXor(b, mask);
+        bool lo = (lane & mask) == 0u;
+        a = lo ? (a + pa) : (pa - a);
+        b = lo ? (b + pb) : (pb - b);
+    }
+    x0 = a * 0.08838834764831844;
+    x1 = b * 0.08838834764831844;
+}
+
+void quantize_q4_0_write_kv(float e_lo, float e_hi, uint lane, uint kv_head, uint slot, bool is_k) {
+    // e_lo = element[lane] (0..63), e_hi = element[lane + 64] (64..127)
+    // Blocks of 32: blk0=[0..31] (lanes 0..31 e_lo), blk1=[32..63] (lanes 32..63 e_lo),
+    //               blk2=[64..95] (lanes 0..31 e_hi), blk3=[96..127] (lanes 32..63 e_hi)
+    float a_lo = abs(e_lo);
+    float m_lo = e_lo;
+    float a_hi = abs(e_hi);
+    float m_hi = e_hi;
+
+    for (uint mask = 1u; mask < 32u; mask <<= 1u) {
+        float pa = subgroupShuffleXor(a_lo, mask);
+        float pm = subgroupShuffleXor(m_lo, mask);
+        if (pa > a_lo) { a_lo = pa; m_lo = pm; }
+
+        float pha = subgroupShuffleXor(a_hi, mask);
+        float phm = subgroupShuffleXor(m_hi, mask);
+        if (pha > a_hi) { a_hi = pha; m_hi = phm; }
+    }
+
+    float d_lo = m_lo / -8.0;
+    float d_hi = m_hi / -8.0;
+    float id_lo = (d_lo != 0.0) ? (1.0 / d_lo) : 0.0;
+    float id_hi = (d_hi != 0.0) ? (1.0 / d_hi) : 0.0;
+
+    // Pair elements [0..15] with [16..31] inside each 32-element block
+    float peer_lo = subgroupShuffleXor(e_lo, 16u);
+    float peer_hi = subgroupShuffleXor(e_hi, 16u);
+
+    uint l16 = lane & 15u;
+    uint half32 = lane >> 5u; // 0 (blk0/blk2) or 1 (blk1/blk3)
+    if ((lane & 16u) == 0u) {
+        uint q0 = clamp(int(e_lo * id_lo + 8.5), 0, 15);
+        uint q1 = clamp(int(peer_lo * id_lo + 8.5), 0, 15);
+        s_bytes[half32 * 16u + l16] = q0 | (q1 << 4u);
+
+        uint r0 = clamp(int(e_hi * id_hi + 8.5), 0, 15);
+        uint r1 = clamp(int(peer_hi * id_hi + 8.5), 0, 15);
+        s_bytes[(2u + half32) * 16u + l16] = r0 | (r1 << 4u);
+    }
+    subgroupBarrier();
+
+    // Layout inside slab: [layer_kv][page_id][kv_head][tok_in_page][blk(0..3)]
+    uint page_id = slot >> 4u;
+    uint tok_in_page = slot & 15u;
+    uint qs_base = pc.layer_kv * pc.layer_stride_qs +
+                   page_id * (pc.n_head_kv * 64u) +
+                   kv_head * 64u +
+                   tok_in_page * 4u;
+    uint d_base = pc.layer_kv * pc.layer_stride_d +
+                  page_id * (pc.n_head_kv * 32u) +
+                  kv_head * 32u +
+                  tok_in_page * 2u;
+
+    if (lane < 4u) {
+        uint off = lane * 16u;
+        uvec4 packed_q = uvec4(
+            s_bytes[off + 0u]  | (s_bytes[off + 1u] << 8u)  | (s_bytes[off + 2u] << 16u)  | (s_bytes[off + 3u] << 24u),
+            s_bytes[off + 4u]  | (s_bytes[off + 5u] << 8u)  | (s_bytes[off + 6u] << 16u)  | (s_bytes[off + 7u] << 24u),
+            s_bytes[off + 8u]  | (s_bytes[off + 9u] << 8u)  | (s_bytes[off + 10u] << 16u) | (s_bytes[off + 11u] << 24u),
+            s_bytes[off + 12u] | (s_bytes[off + 13u] << 8u) | (s_bytes[off + 14u] << 16u) | (s_bytes[off + 15u] << 24u)
+        );
+        if (is_k) k_qs.v[qs_base + lane] = packed_q;
+        else      v_qs.v[qs_base + lane] = packed_q;
+    }
+    if (lane == 0u) {
+        float d0 = d_lo;
+        float d1 = subgroupShuffle(d_lo, 32u);
+        float d2 = d_hi;
+        float d3 = subgroupShuffle(d_hi, 32u);
+        uint p01 = packHalf2x16(vec2(d0, d1));
+        uint p23 = packHalf2x16(vec2(d2, d3));
+        if (is_k) {
+            k_d.v[d_base + 0u] = p01;
+            k_d.v[d_base + 1u] = p23;
+        } else {
+            v_d.v[d_base + 0u] = p01;
+            v_d.v[d_base + 1u] = p23;
+        }
+    }
+}
+
+void main() {
+    uint h = gl_WorkGroupID.x;
+    uint tok = gl_WorkGroupID.y;
+    uint lane = gl_LocalInvocationID.x;
+    if (tok >= pc.n_tokens) return;
+
+    float pos = float(pos_buf.v[tok]);
+    float inv_freq = pow(pc.rope_theta, -float(2u * lane) / 128.0);
+    float angle = pos * inv_freq;
+    float cs = cos(angle);
+    float sn = sin(angle);
+
+    if (h < pc.n_head) {
+        uint base = tok * (pc.n_head * 128u) + h * 128u;
+        float x0 = q_in.v[base + 2u * lane];
+        float x1 = q_in.v[base + 2u * lane + 1u];
+        float r0 = x0 * cs - x1 * sn;
+        float r1 = x0 * sn + x1 * cs;
+        // Reorder to e_lo = elem[lane], e_hi = elem[lane + 64] via LDS
+        s_bytes[2u * lane] = floatBitsToUint(r0);
+        s_bytes[2u * lane + 1u] = floatBitsToUint(r1);
+        subgroupBarrier();
+        float e0 = uintBitsToFloat(s_bytes[lane]);
+        float e1 = uintBitsToFloat(s_bytes[lane + 64u]);
+        if (pc.use_hadamard != 0u) {
+            fwht_128(e0, e1, lane);
+        }
+        q_out.v[base + lane] = e0;
+        q_out.v[base + lane + 64u] = e1;
+    } else {
+        uint kv_h = h - pc.n_head;
+        if (kv_h >= pc.n_head_kv) return;
+        uint slot = uint(slot_buf.v[tok]);
+        uint base = tok * (pc.n_head_kv * 128u) + kv_h * 128u;
+
+        // K: RoPE + optional H_128 + q4_0 write
+        float kx0 = k_in.v[base + 2u * lane];
+        float kx1 = k_in.v[base + 2u * lane + 1u];
+        float kr0 = kx0 * cs - kx1 * sn;
+        float kr1 = kx0 * sn + kx1 * cs;
+        s_bytes[2u * lane] = floatBitsToUint(kr0);
+        s_bytes[2u * lane + 1u] = floatBitsToUint(kr1);
+        subgroupBarrier();
+        float ke0 = uintBitsToFloat(s_bytes[lane]);
+        float ke1 = uintBitsToFloat(s_bytes[lane + 64u]);
+        if (pc.use_hadamard != 0u) {
+            fwht_128(ke0, ke1, lane);
+        }
+        subgroupBarrier();
+        quantize_q4_0_write_kv(ke0, ke1, lane, kv_h, slot, true);
+
+        // V: optional H_64 on [0..63] and [64..127] + q4_0 write
+        float ve0 = v_in.v[base + lane];
+        float ve1 = v_in.v[base + lane + 64u];
+        if (pc.use_hadamard != 0u) {
+            fwht_64(ve0, lane);
+            fwht_64(ve1, lane);
+        }
+        subgroupBarrier();
+        quantize_q4_0_write_kv(ve0, ve1, lane, kv_h, slot, false);
+    }
+}

@@ -6,10 +6,10 @@ See [`PLAN.md`](PLAN.md) for the full optimization targets, exact 64K/80K/256K K
 
 ## Targets
 
-| Directory | Hardware | Memory Cap | Current Baseline | Goal |
+| Directory | Hardware | Memory Cap | Current Baseline | Achieved |
 |---|---|---|---|---|
 | [`pc/`](pc/) | AMD Radeon RX 580 (8 GB GDDR5, Polaris10 `gfx803`, Arch Linux) | 8 GB VRAM (fit `1x64K`, `2x32K`, `4x16K`, `8x8K`) | `35.6 tok/s` (`C=1`), `69.2 tok/s` (`C=4`), `246.3 tok/s` (`pp512`) via `llama.cpp` Vulkan | Maximize C/C++/Vulkan/ROCm/OpenCL/assembly throughput across `C=1..8` and `32K/64K` contexts with zero accuracy loss |
-| [`mac/`](mac/) | Apple M5 Pro (64 GB unified RAM, 20-core Metal 4 GPU w/ NAX) | `<= 35 GB` RAM (leave `:8097` and `:8199` untouched) | `43.9 tok/s` (`C=1`), `245.3 tok/s` (`B=32`), `376 tok/s` (`pp`) via Python MLX (`20.4 tok/s` in `llama.cpp` Metal) | Native C/C++/Objective-C++/Metal 4 NAX + DFlash2 engine targeting `100-200+ tok/s` (`C=1`) and `250-600+ tok/s` batched |
+| [`mac/`](mac/) | Apple M5 Pro (64 GB unified RAM, 20-core Metal 4 GPU w/ NAX) | `<= 35 GB` RAM (leave `:8097` and `:8199` untouched) | `43.9 tok/s` (`C=1`), `52.0 tok/s` (`C=16`), `>140s` timeout (`pp32K`) via Python MLX (`20.4 tok/s` in `llama.cpp` Metal) | Native C++20/Obj-C++/Metal 4 NAX + DFlash2 (`mac/`): **`184.85 tok/s`** (`C=1`, HTTP `179.68`), **`782.15 tok/s`** (`C=32`, HTTP `568.90`), `32K` pp `733.7 tok/s`, `8x32K` & `1x256K` verified at `<= 24.3 GB` |
 
 ## Measured Context Fit (`pc1` RX 580 8 GB, `QAD-Q4_K_M` + `q4_0` KV)
 
@@ -28,18 +28,18 @@ See [`PLAN.md`](PLAN.md) for the full optimization targets, exact 64K/80K/256K K
 CTX=65536 NP=2 bash pc/serve_rx580.sh
 ```
 
-### Mac (Apple M5 Pro)
+### Mac (Apple M5 Pro — Native Metal 4 NAX + DFlash2)
 
 ```bash
-python3 mac/nanbeige_mlx_server.py \
-  --model balllvin/Nanbeige4.3-3B-Abliterated-Arete-QAD \
-  --alias nanbeige4.3-3b-arete-qad-q4 \
-  --quant-mode q4_k_m --kv-bits 4 --kv-group-size 32 \
-  --host 0.0.0.0 --port 8200 --max-cache-gb 6 --wired-limit-gb 8
+bash mac/build.sh
+mac/build/test_kernels
+bash mac/serve.sh --kv-budget-gb 14.5   # OpenAI HTTP/SSE server on :8201
 ```
+
+See [`mac/README.md`](mac/README.md) for standalone/HTTP benchmark suites, `1x256K` needle verification, and full before/after tables.
 
 ### Benchmark Any OpenAI-Compatible Endpoint
 
 ```bash
-python3 benchmarks/bench_server.py --base-url http://127.0.0.1:8200 --model nanbeige4.3-3b-arete-qad-q4 --concurrencies 1,2,4,8
+python3 benchmarks/bench_server.py --base-url http://127.0.0.1:8201 --model nanbeige4.3-3b-arete-qad-q4 --concurrencies 1,2,4,8,16,32
 ```

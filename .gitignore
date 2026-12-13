@@ -1,0 +1,10 @@
+__pycache__/
+*.pyc
+.venv/
+build/
+*.gguf
+*.safetensors
+*.bin
+*.dylib
+*.so
+.DS_Store

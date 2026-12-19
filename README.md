@@ -43,3 +43,7 @@ See [`mac/README.md`](mac/README.md) for standalone/HTTP benchmark suites, `1x25
 ```bash
 python3 benchmarks/bench_server.py --base-url http://127.0.0.1:8201 --model nanbeige4.3-3b-arete-qad-q4 --concurrencies 1,2,4,8,16,32
 ```
+
+## License
+
+Additional license: [MIT + NO CLAUDE License (MITNC-1.0)](LICENSE-MITNC) ([source](https://github.com/the-shop/mitnc)).
